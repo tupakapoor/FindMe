@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android", "web"],
+  "apple": {
+    "modules": ["FindmeRangingModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.findmeranging.FindmeRangingModule"]
+  }
+}
