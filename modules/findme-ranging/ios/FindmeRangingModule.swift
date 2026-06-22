@@ -12,9 +12,110 @@ private struct PeerEntry {
   var rssi: Int
 }
 
+private protocol FindmeBleDelegate: AnyObject {
+  func bleDidUpdateCentralState(_ state: CBManagerState)
+  func bleDidUpdatePeripheralState(_ state: CBManagerState)
+  func bleDidDiscoverPeer(id: String, displayName: String, rssi: Int)
+}
+
+private final class BleCoordinator: NSObject, CBCentralManagerDelegate, CBPeripheralManagerDelegate {
+  weak var delegate: FindmeBleDelegate?
+
+  private(set) var centralManager: CBCentralManager!
+  private(set) var peripheralManager: CBPeripheralManager!
+
+  override init() {
+    super.init()
+    centralManager = CBCentralManager(delegate: self, queue: nil)
+    peripheralManager = CBPeripheralManager(delegate: self, queue: nil)
+  }
+
+  func startScanning() {
+    guard centralManager.state == .poweredOn else { return }
+    centralManager.scanForPeripherals(
+      withServices: [serviceUUID],
+      options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+    )
+  }
+
+  func stopScanning() {
+    centralManager.stopScan()
+  }
+
+  func startAdvertising(displayName: String) {
+    guard peripheralManager.state == .poweredOn else { return }
+
+    let nameData = Data(displayName.utf8.prefix(20))
+    var manufacturerPayload = Data()
+    manufacturerPayload.append(UInt8(manufacturerId & 0xFF))
+    manufacturerPayload.append(UInt8((manufacturerId >> 8) & 0xFF))
+    manufacturerPayload.append(nameData)
+
+    let advertisement: [String: Any] = [
+      CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
+      CBAdvertisementDataServiceDataKey: [serviceUUID: nameData],
+      CBAdvertisementDataManufacturerDataKey: manufacturerPayload,
+    ]
+
+    peripheralManager.startAdvertising(advertisement)
+  }
+
+  func stopAdvertising() {
+    peripheralManager.stopAdvertising()
+  }
+
+  func centralManagerDidUpdateState(_ central: CBCentralManager) {
+    delegate?.bleDidUpdateCentralState(central.state)
+  }
+
+  func centralManager(
+    _ central: CBCentralManager,
+    didDiscover peripheral: CBPeripheral,
+    advertisementData: [String: Any],
+    rssi RSSI: NSNumber
+  ) {
+    let peerName = parseDisplayName(from: advertisementData) ?? "Nearby user"
+    delegate?.bleDidDiscoverPeer(
+      id: peripheral.identifier.uuidString,
+      displayName: peerName,
+      rssi: RSSI.intValue
+    )
+  }
+
+  func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+    delegate?.bleDidUpdatePeripheralState(peripheral.state)
+  }
+}
+
+private func parseDisplayName(from advertisementData: [String: Any]) -> String? {
+  if let serviceData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
+     let payload = serviceData[serviceUUID],
+     let name = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+     !name.isEmpty {
+    return name
+  }
+
+  if let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+     manufacturerData.count > 2 {
+    let companyId = UInt16(manufacturerData[0]) | (UInt16(manufacturerData[1]) << 8)
+    if companyId == manufacturerId,
+       let name = String(data: manufacturerData.dropFirst(2), encoding: .utf8)?
+         .trimmingCharacters(in: .whitespacesAndNewlines),
+       !name.isEmpty {
+      return name
+    }
+  }
+
+  if let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String,
+     !localName.isEmpty {
+    return localName
+  }
+
+  return nil
+}
+
 public class FindmeRangingModule: Module {
-  private var centralManager: CBCentralManager?
-  private var peripheralManager: CBPeripheralManager?
+  private var bleCoordinator: BleCoordinator?
   private var isVisibleMode = false
   private var displayName = "FindMe User"
   private var seenPeers: [String: PeerEntry] = [:]
@@ -67,15 +168,14 @@ public class FindmeRangingModule: Module {
 
     isVisibleMode = true
 
-    if centralManager == nil {
-      centralManager = CBCentralManager(delegate: self, queue: nil)
-    }
-    if peripheralManager == nil {
-      peripheralManager = CBPeripheralManager(delegate: self, queue: nil)
+    if bleCoordinator == nil {
+      let coordinator = BleCoordinator()
+      coordinator.delegate = self
+      bleCoordinator = coordinator
     }
 
-    startScanningIfReady()
-    startAdvertisingIfReady()
+    bleCoordinator?.startScanning()
+    bleCoordinator?.startAdvertising(displayName: self.displayName)
     startPeerWatchdog()
 
     sendEvent("onStatusChange", [
@@ -88,8 +188,8 @@ public class FindmeRangingModule: Module {
     guard isVisibleMode else { return }
     isVisibleMode = false
 
-    centralManager?.stopScan()
-    peripheralManager?.stopAdvertising()
+    bleCoordinator?.stopScanning()
+    bleCoordinator?.stopAdvertising()
 
     watchdogTimer?.invalidate()
     watchdogTimer = nil
@@ -100,32 +200,6 @@ public class FindmeRangingModule: Module {
       "status": "idle",
       "message": "Tap the button to be found",
     ])
-  }
-
-  private func startScanningIfReady() {
-    guard isVisibleMode, let central = centralManager, central.state == .poweredOn else { return }
-    central.scanForPeripherals(
-      withServices: [serviceUUID],
-      options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
-    )
-  }
-
-  private func startAdvertisingIfReady() {
-    guard isVisibleMode, let peripheral = peripheralManager, peripheral.state == .poweredOn else { return }
-
-    let nameData = Data(displayName.utf8.prefix(20))
-    var manufacturerPayload = Data()
-    manufacturerPayload.append(UInt8(manufacturerId & 0xFF))
-    manufacturerPayload.append(UInt8((manufacturerId >> 8) & 0xFF))
-    manufacturerPayload.append(nameData)
-
-    let advertisement: [String: Any] = [
-      CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
-      CBAdvertisementDataServiceDataKey: [serviceUUID: nameData],
-      CBAdvertisementDataManufacturerDataKey: manufacturerPayload,
-    ]
-
-    peripheral.startAdvertising(advertisement)
   }
 
   private func startPeerWatchdog() {
@@ -209,39 +283,14 @@ public class FindmeRangingModule: Module {
     return min(max(pow(10.0, ratio), 0.3), 30.0)
   }
 
-  private func parseDisplayName(from advertisementData: [String: Any]) -> String? {
-    if let serviceData = advertisementData[CBAdvertisementDataServiceDataKey] as? [CBUUID: Data],
-       let payload = serviceData[serviceUUID],
-       let name = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !name.isEmpty {
-      return name
-    }
-
-    if let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
-       manufacturerData.count > 2 {
-      let companyId = UInt16(manufacturerData[0]) | (UInt16(manufacturerData[1]) << 8)
-      if companyId == manufacturerId,
-         let name = String(data: manufacturerData.dropFirst(2), encoding: .utf8)?
-           .trimmingCharacters(in: .whitespacesAndNewlines),
-         !name.isEmpty {
-        return name
+  private func handleBleState(_ state: CBManagerState, kind: String) {
+    switch state {
+    case .poweredOn:
+      if kind == "central" {
+        bleCoordinator?.startScanning()
+      } else {
+        bleCoordinator?.startAdvertising(displayName: displayName)
       }
-    }
-
-    if let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String,
-       !localName.isEmpty {
-      return localName
-    }
-
-    return nil
-  }
-}
-
-extension FindmeRangingModule: CBCentralManagerDelegate {
-  public func centralManagerDidUpdateState(_ central: CBCentralManager) {
-    switch central.state {
-    case .poweredOn:
-      startScanningIfReady()
     case .poweredOff:
       sendEvent("onError", ["message": "Please enable Bluetooth to find nearby users."])
     case .unauthorized:
@@ -250,33 +299,18 @@ extension FindmeRangingModule: CBCentralManagerDelegate {
       break
     }
   }
-
-  public func centralManager(
-    _ central: CBCentralManager,
-    didDiscover peripheral: CBPeripheral,
-    advertisementData: [String: Any],
-    rssi RSSI: NSNumber
-  ) {
-    let peerName = parseDisplayName(from: advertisementData) ?? "Nearby user"
-    handleDiscoveredPeer(
-      id: peripheral.identifier.uuidString,
-      displayName: peerName,
-      rssi: RSSI.intValue
-    )
-  }
 }
 
-extension FindmeRangingModule: CBPeripheralManagerDelegate {
-  public func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-    switch peripheral.state {
-    case .poweredOn:
-      startAdvertisingIfReady()
-    case .poweredOff:
-      sendEvent("onError", ["message": "Please enable Bluetooth to find nearby users."])
-    case .unauthorized:
-      sendEvent("onError", ["message": "Bluetooth permission is required."])
-    default:
-      break
-    }
+extension FindmeRangingModule: FindmeBleDelegate {
+  func bleDidUpdateCentralState(_ state: CBManagerState) {
+    handleBleState(state, kind: "central")
+  }
+
+  func bleDidUpdatePeripheralState(_ state: CBManagerState) {
+    handleBleState(state, kind: "peripheral")
+  }
+
+  func bleDidDiscoverPeer(id: String, displayName: String, rssi: Int) {
+    handleDiscoveredPeer(id: id, displayName: displayName, rssi: rssi)
   }
 }
